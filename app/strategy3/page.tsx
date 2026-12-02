@@ -74,25 +74,46 @@ function volumeAccumulationTick(s: StoredStrategy3Signal) {
 }
 
 /**
- * Ranks by streak length, weekly first, then daily, then 4H — per the
- * request: "a stock which has been below weekly supertrend max will show
- * on top for long positions, after that daily and 4H will be given
- * importance" (shorts work the same way, just on their own ABOVE
- * streaks — the fields hold the same streak-length numbers either way,
- * only the tick LABEL differs by direction). Each is a hard priority
- * level, not a weighted blend: a longer weekly streak always wins
- * regardless of daily/4H, matching "max" in the request rather than
- * averaging the three together. The confirmed volume-accumulation ratio
- * only breaks a remaining tie after all three timeframes match exactly —
- * a minor addition on top of the three explicitly requested criteria, not
- * a replacement for any of them.
+ * Projected % return from buying the direction-relevant ATM/ITM option
+ * today and holding until the direction-relevant gap fills, valued at
+ * INTRINSIC VALUE ONLY (no time value at all) at that future spot level —
+ * per the request: "show what % return if possible if we buy the option
+ * today and we achieve the gap fill before the expiry... let's not get
+ * into time value, go as per intrinsic value only."
+ *
+ * This single number is also exactly the combination of the two ranking
+ * criteria the request names: a cheaper premium (lower premiumPercentOfStrike)
+ * raises it for a fixed gap (bigger numerator AND smaller denominator), and
+ * a bigger favorable-side gap raises it for a fixed premium (bigger
+ * intrinsic value at the target) — so ranking by this return doubles as
+ * ranking by "cheap premium + big gap", not a separate blend.
+ *
+ * Returns null when there's no ATM option resolved, or no gap on the
+ * direction-relevant side (gapUp for longs, gapDown for shorts) to target.
  */
-function sortByStreaks(signals: StoredStrategy3Signal[]): StoredStrategy3Signal[] {
+function gapFillReturnPercent(s: StoredStrategy3Signal): number | null {
+  if (!s.atmOption) return null;
+  const gap = s.direction === "long" ? s.gapUp : s.gapDown;
+  if (!gap) return null;
+  const { premium, strike, optionType } = s.atmOption;
+  if (premium <= 0) return null;
+  const intrinsicAtGap = optionType === "CE" ? Math.max(0, gap.price - strike) : Math.max(0, strike - gap.price);
+  return ((intrinsicAtGap - premium) / premium) * 100;
+}
+
+/**
+ * Ranks by the projected gap-fill return above, highest first — the
+ * single metric that already captures "cheaper premium + bigger favorable
+ * gap = max return" per the request. A signal with no computable return
+ * (missing ATM option or missing direction-relevant gap) sorts to the
+ * bottom rather than being guessed at, same "missing data never helps
+ * ranking" convention used everywhere else in this app.
+ */
+function sortByGapFillReturn(signals: StoredStrategy3Signal[]): StoredStrategy3Signal[] {
   return [...signals].sort((a, b) => {
-    if (b.weeklyStreakBars !== a.weeklyStreakBars) return b.weeklyStreakBars - a.weeklyStreakBars;
-    if (b.dailyStreakBars !== a.dailyStreakBars) return b.dailyStreakBars - a.dailyStreakBars;
-    if (b.fourHourStreakBars !== a.fourHourStreakBars) return b.fourHourStreakBars - a.fourHourStreakBars;
-    return (b.volumeAccumulation?.ratio ?? 0) - (a.volumeAccumulation?.ratio ?? 0);
+    const ra = gapFillReturnPercent(a) ?? -Infinity;
+    const rb = gapFillReturnPercent(b) ?? -Infinity;
+    return rb - ra;
   });
 }
 
@@ -108,8 +129,8 @@ export default async function Strategy3Page() {
   }
 
   const validSignals = (latest?.signals ?? []).filter(isCurrentShape);
-  const longSignals = sortByStreaks(validSignals.filter((s) => s.direction === "long"));
-  const shortSignals = sortByStreaks(validSignals.filter((s) => s.direction === "short"));
+  const longSignals = sortByGapFillReturn(validSignals.filter((s) => s.direction === "long"));
+  const shortSignals = sortByGapFillReturn(validSignals.filter((s) => s.direction === "short"));
 
   return (
     <main className="px-4 pt-6">
@@ -117,11 +138,12 @@ export default async function Strategy3Page() {
       <p className="mt-1 text-sm text-muted">
         Tracks every F&amp;O stock whose Supertrend trend agrees on the weekly, daily, AND 4H chart at once — below
         all three for longs (BW/BD/B4H), above all three for shorts (AW/AD/A4H), regardless of WaveTrend. Each tick
-        shows how many bars that timeframe's trend has held; ranked by streak length, weekly first, then daily, then
-        4H — a stock that's been below (or above) the longest on the weekly chart sits on top. Both the nearest gap
-        up and gap down are shown either way, and 🐋 flags a stock whose own futures contract has seen a recent
-        few-day volume buildup at least double its 3-month average. The Supertrend + SMA crossover strategy and
-        Strategy Tab 2's WT gate play no part here.
+        shows how many bars that timeframe's trend has held. Ranked by projected return: buy the ATM/ITM option today,
+        hold until the nearest favorable-side gap fills (gap up for longs, gap down for shorts), value the option at
+        INTRINSIC VALUE ONLY at that target (no time value) — cheaper premium and a bigger gap both push this higher,
+        so it's the one number combining both. Both the nearest gap up and gap down are still shown either way, and
+        🐋 flags a stock whose own futures contract has seen a recent few-day volume buildup at least double its
+        3-month average. The Supertrend + SMA crossover strategy and Strategy Tab 2's WT gate play no part here.
       </p>
 
       <div className="mt-4">
@@ -234,6 +256,19 @@ export default async function Strategy3Page() {
                           )}
                         </p>
                       )}
+                      {(() => {
+                        const gapFillReturn = gapFillReturnPercent(s);
+                        if (gapFillReturn === null) return null;
+                        return (
+                          <p
+                            className={`mt-1 text-[11px] font-semibold ${gapFillReturn >= 0 ? "text-accent" : "text-danger"}`}
+                            title="Intrinsic value only at the gap target, no time value — (intrinsic at gap - premium paid) / premium paid"
+                          >
+                            Gap-fill return (intrinsic only) {gapFillReturn >= 0 ? "+" : ""}
+                            {gapFillReturn.toFixed(0)}%
+                          </p>
+                        );
+                      })()}
                     </li>
                   ))}
                 </ul>
